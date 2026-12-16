@@ -2784,12 +2784,18 @@ _fake_cmux2() {
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$C2/calls.log"
 case "\$*" in
-  "workspace list --json"|"--all-sessions workspace list --json") cat "$C2/ws.json" ;;
+  "workspace list --json") cat "$C2/ws.json" ;;
+  "--all-sessions workspace list --json")
+    # a concurrent grove go writing its record while this listing is taken
+    if [ -n "\${NEWREC:-}" ]; then printf '/wt/new\\n' > "\$NEWREC"; fi
+    cat "$C2/ws.json" ;;
   "workspace list --tree --json") cat "$C2/tree.json" ;;
   "workspace group list --json")  cat "$C2/groups.json" ;;
   "workspace create "*)           cat "$C2/create.json" ;;
   "workspace group create "*)     echo '{"value":{"id":"grp_new","name":"x"}}' ;;
-  "terminal "*" send "*)          [ ! -e "$C2/send-fails" ] ;;
+  "terminal "*" send "*)
+    if [ -n "\${ROOMCHECK:-}" ] && [ -e "\$ROOMCHECK" ]; then : > "$C2/record-before-send"; fi
+    [ ! -e "$C2/send-fails" ] ;;
   "workspace "*" close"|"workspace group "*|"workspace "*" focus") exit 0 ;;
   *) exit 1 ;;
 esac
@@ -2804,9 +2810,11 @@ SH
   _fake_cmux2
   local r="$BATS_TEST_TMPDIR/spawn"; git init -q -b main "$r"; r=$(cd "$r" && pwd -P)
   GROVE_CMUX_DIALECT=v2
-  run grove_cmux_spawn "$BATS_TEST_TMPDIR/cmux2" feat/a /wt/a "claude" /wt/a "$r"
+  ROOMCHECK="$r/.git/grove/rooms/ws_new" \
+    run grove_cmux_spawn "$BATS_TEST_TMPDIR/cmux2" feat/a /wt/a "claude" /wt/a "$r"
   [ "$status" -eq 0 ]
   [ "$output" = ws_new ]
+  [ -e "$C2/record-before-send" ]          # the record existed when the line was sent
   [ "$(grove_rooms_json "$r")" = '{"ws_new":"/wt/a"}' ]
   run cat "$C2/calls.log"
   [ "${lines[0]}" = "workspace create --name feat/a --cwd /wt/a --json" ]
@@ -2894,6 +2902,9 @@ SH
   grove_rooms_prune "$BATS_TEST_TMPDIR/cmux2" "$r"
   [ "$(grove_rooms_json "$r" | jq -c 'keys')" = '["ws_live"]' ]
   grep -qx -- '--all-sessions workspace list --json' "$C2/calls.log"
+  # a record written while the listing is taken (concurrent grove go) survives
+  NEWREC="$(grove_rooms_dir "$r")/ws_racer" grove_rooms_prune "$BATS_TEST_TMPDIR/cmux2" "$r"
+  [ "$(grove_rooms_json "$r" | jq -c 'keys')" = '["ws_live","ws_racer"]' ]
 }
 
 # _rm2_setup — the #49 fixture (real repo, room test/a switched to test/b,
@@ -2918,6 +2929,8 @@ _closed2() { grep -E '^workspace ws_[a-z]+ close' "$C2/calls.log" || true; }
 
 @test "rm on cmux 2.0: a switched room is found by its room record, removed by path, tab closed, record dropped" {
   _rm2_setup
+  # the room's shell sits in the main checkout: the cwd rung can't find it, only the record
+  sed -i.bak "s#\"cwd\":\"$WT_A\"#\"cwd\":\"$REPO49\"#" "$C2/tree.json"
   _grm49 test/a
   [ "$status" -eq 0 ]
   [[ "$output" == *"resolved from workspace ws_room's record"* ]]
@@ -2957,4 +2970,46 @@ _closed2() { grep -E '^workspace ws_[a-z]+ close' "$C2/calls.log" || true; }
   _grm49 --path "$WT_A" test/a
   [[ "$output" == *"belongs to worktree $R/wt/other"*"leaving it open"* ]]
   [ -z "$(_closed2)" ]
+}
+
+@test "cmux_detect: sets the dialect from a live listing; a failed listing leaves it unset (= 0.6x)" {
+  source "$GROVE"
+  _fake_cmux2
+  GROVE_CMUX_DIALECT=""
+  grove_cmux_detect "$BATS_TEST_TMPDIR/cmux2"
+  [ "$GROVE_CMUX_DIALECT" = v2 ]
+  GROVE_CMUX_DIALECT=""
+  echo '{"workspaces":[]}' > "$C2/ws.json"
+  grove_cmux_detect "$BATS_TEST_TMPDIR/cmux2"
+  [ "$GROVE_CMUX_DIALECT" = v1 ]
+  GROVE_CMUX_DIALECT=""
+  echo 'cmux: connection refused' > "$C2/ws.json"
+  run grove_cmux_detect "$BATS_TEST_TMPDIR/cmux2"; [ "$status" -ne 0 ]
+  [ -z "$GROVE_CMUX_DIALECT" ]
+}
+
+@test "0.6x spawn: the same single create call as before (env stamp + --command); no ref → failure" {
+  source "$GROVE"
+  _fake_cmux '{"groups":[]}'
+  local bin="$BATS_TEST_TMPDIR/cmux" log="$BATS_TEST_TMPDIR/cmux.log"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> %q\nprintf %%s "${CREATE_REPLY}"\n' "$log" > "$bin"
+  CREATE_REPLY='{"workspace_ref":"workspace:7","surface_ref":"surface:1"}' \
+    run grove_cmux_spawn "$bin" feat/a /wt/a 'claude "$p"' /wt/a /repo
+  [ "$status" -eq 0 ]; [ "$output" = workspace:7 ]
+  [ "$(cat "$log")" = "workspace create --cwd /wt/a --name feat/a --command claude \"\$p\" --env GROVE_WORKTREE_PATH=/wt/a --env GROVE_REPO_PATH=/repo --env GROVE_VERSION=$GROVE_VERSION --json" ]
+  [ ! -e "$BATS_TEST_TMPDIR/.git" ]                                   # no room record on 0.6x
+  CREATE_REPLY='{"error":"x"}' run grove_cmux_spawn "$bin" feat/a /wt/a claude /wt/a /repo
+  [ "$status" -eq 1 ]
+}
+
+@test "restyle: a failed cmux group listing is an error, not 'no group yet'" {
+  local d="$BATS_TEST_TMPDIR/restylefail"; mkdir -p "$d/bin"
+  git init -q -b main "$d/repo"
+  printf '#!/usr/bin/env bash\necho "cmux: connection refused" >&2\nexit 1\n' > "$d/bin/cmux"
+  chmod +x "$d/bin/cmux"
+  cd "$d/repo"
+  run env GROVE_CMUX="$d/bin/cmux" "$GROVE" restyle
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"could not list cmux groups"* ]]
+  [[ "$output" != *"no cmux group"* ]]
 }

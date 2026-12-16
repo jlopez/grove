@@ -17,7 +17,8 @@ All notable changes to grove are documented here. Format follows
   launch line into it (exporting `GROVE_WORKTREE_PATH`/`GROVE_REPO_PATH`/`GROVE_VERSION`
   first, so the shell and the agent still see them; a tab added later does not), files it
   in the repo's group by name (2.0 groups have no anchor tab, so none is created at the
-  main checkout), and on any failure after the create closes the half-made tab. Because
+  main checkout), and closes the half-made tab if writing its record or starting the
+  agent fails. Because
   2.0 can't store per-workspace env, grove's record of which worktree a tab belongs to
   (#18, #49) is kept in `.git/grove/rooms/<tab id>` in the repo's shared git dir: private
   to git, invisible in the sidebar, and outliving the worktree so `wt merge` → `grove rm`

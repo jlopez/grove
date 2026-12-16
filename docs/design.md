@@ -462,8 +462,9 @@ candidates, anchor checks) read listings in the 0.6x shape and are untouched. Un
   "unstamped". With no anchors reported, the anchor guards and `grove_reanchor_group` in
   `grove rm` are unreachable on 2.0 — correct, since 2.0 has no group to dissolve.
 - **One wrapper per verb** (`grove_cmux_spawn`, `_group_create`, `_group_add`,
-  `_group_color`, `_group_icon`, `_close`, `_focus`); no call site branches on the dialect
-  itself. The 0.6x side of each wrapper issues exactly the call grove made before.
+  `_group_color`, `_group_icon`, `_close`, `_focus`). Outside them only the room-record
+  upkeep (prune in `go`, delete in `rm`) checks the dialect. The 0.6x side of each wrapper
+  issues the same cmux call grove made before.
 
 **Spawn on 2.0** (`grove_cmux_spawn`): `workspace create --name <branch> --cwd <wt>` makes a
 plain login-shell tab; grove writes the room record; then `terminal <id> send --text <line>`
@@ -472,7 +473,8 @@ run, and the tab outlives the agent; `--shell` would close it). The line is
 `export GROVE_WORKTREE_PATH=… GROVE_REPO_PATH=… GROVE_VERSION=…; <launch>`, so the shell
 and the agent still get the identity — but, unlike 0.6x's workspace env, a tab added to
 the room later does not. The prompt still travels by temp file (#26); a test keeps the line
-under the 1KB canonical-mode cap. 2.0's spawn is not atomic, so if the record or the send
+under the 1KB canonical-mode cap (cheap insurance: `send` pastes, but the line is typed
+before the shell's prompt is up). 2.0's spawn is not atomic, so if the record or the send
 fails, grove closes the new tab and drops its record before dying: a half-made room would
 otherwise trip the attach gate on the next `grove go`. Filing under the group follows, as on
 0.6x. `create --name` marks the name user-set (`extra.name_source: user`), so 2.0's
@@ -485,7 +487,7 @@ canonical worktree path (`grove_rooms_*`, `grove_room_*`).
 
 - **Where, and why there:** the repo's *shared* git dir (`.git/grove/rooms/` of the main
   checkout), private to git — never a change, no `.gitignore` entry, nothing in the sidebar,
-  out of reach of cmux and of the agents running in it. Not workspace status entries (cmux
+  and untouched by cmux (an agent could still edit it, as it could anything in `.git`). Not workspace status entries (cmux
   defines those as a work-status pill agents should clear when done) and not the workspace
   description (visible and user-editable). Not the per-worktree `.git/worktrees/<name>/`
   either: that is deleted with the worktree, and `grove rm`'s `gone` rung needs the record

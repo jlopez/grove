@@ -1282,13 +1282,18 @@ grove_room_delete() {
 # session is still valid; if that listing fails, nothing is pruned.
 grove_rooms_prune() {
   local dir live f id
+  local snap=()
   dir=$(grove_rooms_dir "$2") && [ -d "$dir" ] || return 0
+  # Snapshot the records BEFORE listing the tabs: a record written after the
+  # listing (a concurrent `grove go` in the same repo) is for a tab the
+  # listing can't know yet, and must not be pruned.
+  for f in "$dir"/ws_*; do if [ -e "$f" ]; then snap+=("$f"); fi; done
+  [ ${#snap[@]} -gt 0 ] || return 0
   live=$(CMUX_QUIET=1 "$1" --all-sessions workspace list --json 2>/dev/null </dev/null \
          | jq -r 'if type == "array" then .[].id else error("shape") end' 2>/dev/null) \
     || return 0
   [ -n "$live" ] || return 0
-  for f in "$dir"/ws_*; do
-    [ -e "$f" ] || continue
+  for f in "${snap[@]}"; do
     id=${f##*/}
     grep -Fxq -- "$id" <<<"$live" || rm -f -- "$f"
   done
@@ -1542,7 +1547,7 @@ grove_group_member_refs() {
 # member workspace of the cmux group named <repo>. Pure; unknown group or
 # malformed listings fail closed (exit 1).
 grove_member_of_group() {
-  grove_group_member_refs "$1" "$2" | grep -Fxq "$3"
+  grep -Fxq -- "$3" <<<"$(grove_group_member_refs "$1" "$2")"
 }
 
 # grove_anchor_of_other_group <groups-json> <repo> <ref> — print an identifier
@@ -2653,7 +2658,11 @@ grove_restyle() {
 
   grove_cmux_detect "$CMUX" || true
   local gid
-  gid=$(grove_cmux_group_find "$CMUX" "$REPO")
+  # A failed listing is an error, not "no group yet" (it was fatal before the
+  # wrappers too: the pipeline's cmux failure ended the run under pipefail).
+  local groups
+  groups=$(grove_cmux_groups_json "$CMUX") || die "could not list cmux groups — see 'grove doctor'"
+  gid=$(grove_group_ref "$groups" "$REPO")
   [ -n "$gid" ] || { warn "no cmux group for '$REPO' yet — run 'grove go' first"; return 0; }
 
   grove_apply_style "$CMUX" "$gid" "$REPO" "$WORKTREE_ROOT"
@@ -2887,7 +2896,7 @@ grove_init() {
   touch "$GROVE_CONFIG"
 
   # 1. cmux Claude plugin (activity markers + statusline source).
-  if wt config show 2>/dev/null | grep -qi "Plugin installed"; then
+  if grep -qi "Plugin installed" <<<"$(wt config show 2>/dev/null)"; then
     info "cmux Claude plugin already installed"
   else
     info "installing cmux Claude plugin…"
