@@ -2692,3 +2692,269 @@ JSON
   [[ "$output" == *"git branch -D test/a"* ]]
   git -C "$REPO49" show-ref --verify --quiet refs/heads/test/a
 }
+
+# --- cmux 2.0 dialect (docs/design.md, "cmux 2.0 — the second CLI dialect") ---------------------------------
+# cmux 2.0 replaced the CLI. grove detects the dialect from the shape of
+# `workspace list --json`, normalizes 2.0 listings into the 0.6x shape the
+# matchers read, routes every call through per-verb wrappers, and keeps the
+# room's identity in <git-common-dir>/grove/rooms/<ws_id> (2.0 has no
+# workspace env). Fixture shapes below are copied from cmux 2.0.0.
+
+@test "cmux_dialect_of: array → v2, object → v1, anything else → nothing" {
+  source "$GROVE"
+  [ "$(grove_cmux_dialect_of '[{"id":"ws_1"}]')" = v2 ]
+  [ "$(grove_cmux_dialect_of '[]')" = v2 ]
+  [ "$(grove_cmux_dialect_of '{"workspaces":[]}')" = v1 ]
+  [ -z "$(grove_cmux_dialect_of 'cmux: unknown resource scope')" ]
+  [ -z "$(grove_cmux_dialect_of '')" ]
+}
+
+@test "v2_groups_norm: members from group_id, no anchor, color/icon carried; bad input fails" {
+  source "$GROVE"
+  local g='[{"id":"grp_a","name":"grove","color":"#2E8B57","icon":"leaf.fill"},{"id":"grp_b","name":"other","color":null,"icon":null}]'
+  local w='[{"id":"ws_1","group_id":"grp_a"},{"id":"ws_2","group_id":"grp_b"},{"id":"ws_3","group_id":"grp_a"},{"id":"ws_4","group_id":null}]'
+  run grove_v2_groups_norm "$g" "$w"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.groups[0]' <<<"$output")" = '{"ref":"grp_a","name":"grove","anchor_workspace_ref":null,"member_workspace_refs":["ws_1","ws_3"],"custom_color":"#2E8B57","icon_symbol":"leaf.fill"}' ]
+  [ "$(jq -c '.groups[1].member_workspace_refs' <<<"$output")" = '["ws_2"]' ]
+  # the 0.6x matchers read it unchanged
+  [ "$(grove_group_ref "$output" grove)" = grp_a ]
+  [ -z "$(grove_group_anchor_ref "$output" grove)" ]
+  run grove_v2_groups_norm '{"code":"usage.invalid"}' "$w"; [ "$status" -ne 0 ]
+  run grove_v2_groups_norm "$g" 'not json';                [ "$status" -ne 0 ]
+}
+
+@test "v2_workspaces_norm: first terminal cwd across panes, room record as stamp, cloud rows dropped" {
+  source "$GROVE"
+  local tree='[
+    {"id":"ws_home","name":"Home","panes":[{"tabs":[{"content_kind":"conversation","id":"tab_1"}]}]},
+    {"id":"ws_room","name":"feat/a","panes":[
+       {"tabs":[{"content_kind":"browser","id":"tab_2"}]},
+       {"tabs":[{"content_kind":"terminal","cwd":"/wt/a","id":"tab_3"},{"content_kind":"terminal","cwd":"/elsewhere","id":"tab_4"}]}]},
+    {"id":"ws_cloud","name":"vm","origin":"cloud","panes":[]}]'
+  run grove_v2_workspaces_norm "$tree" '{"ws_room":"/wt/a"}'
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.workspaces' <<<"$output")" = '[{"ref":"ws_home","title":"Home","current_directory":null,"grove_worktree_path":null},{"ref":"ws_room","title":"feat/a","current_directory":"/wt/a","grove_worktree_path":"/wt/a"}]' ]
+  run grove_v2_workspaces_norm '{"workspaces":[]}' '{}'; [ "$status" -ne 0 ]
+}
+
+@test "room records: write/read/delete round-trip in the shared git dir, from any worktree" {
+  source "$GROVE"
+  local r="$BATS_TEST_TMPDIR/rooms"
+  git init -q -b main "$r/repo"; _git49 -C "$r/repo" commit -q --allow-empty -m init
+  _git49 -C "$r/repo" worktree add -q -b feat "$r/wt" main
+  r=$(cd "$r" && pwd -P)
+  [ "$(grove_rooms_dir "$r/repo")" = "$r/repo/.git/grove/rooms" ]
+  [ "$(grove_rooms_dir "$r/wt")" = "$r/repo/.git/grove/rooms" ]     # same dir from a linked worktree
+  [ "$(grove_rooms_json "$r/repo")" = '{}' ]                         # no dir yet
+  grove_room_write "$r/repo" ws_aa "$r/wt"
+  grove_room_write "$r/repo" ws_bb "/some/where"
+  [ "$(grove_rooms_json "$r/wt" | jq -cS .)" = "{\"ws_aa\":\"$r/wt\",\"ws_bb\":\"/some/where\"}" ]
+  [ -z "$(git -C "$r/wt" status --porcelain)" ]                      # never a change in git's eyes
+  grove_room_delete "$r/repo" ws_aa
+  [ "$(grove_rooms_json "$r/repo")" = '{"ws_bb":"/some/where"}' ]
+  # the record outlives the worktree (the `gone` rung needs it)
+  _git49 -C "$r/repo" worktree remove "$r/wt"
+  grove_room_write "$r/repo" ws_cc "$r/wt"
+  [ "$(grove_rooms_json "$r/repo" | jq -r .ws_cc)" = "$r/wt" ]
+  # unsafe ids are refused, never written outside the directory
+  run grove_room_write "$r/repo" "ws_../../x" /p; [ "$status" -ne 0 ]
+  run grove_room_write "$r/repo" "notws" /p;      [ "$status" -ne 0 ]
+  [ -z "$(grove_rooms_json "")" ] || [ "$(grove_rooms_json "")" = '{}' ]
+}
+
+@test "room records: a malformed record is skipped with a warning, the rest still read" {
+  source "$GROVE"
+  local r="$BATS_TEST_TMPDIR/roomsbad"
+  git init -q -b main "$r"
+  grove_room_write "$r" ws_good /wt/good
+  printf 'relative/path\n' > "$(grove_rooms_dir "$r")/ws_bad"
+  run grove_rooms_json "$r"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ignoring unreadable room record"*"ws_bad"* ]]
+  [[ "$output" == *'{"ws_good":"/wt/good"}' ]]
+}
+
+# _fake_cmux2 — a cmux 2.0 stub at $BATS_TEST_TMPDIR/cmux2 that logs every call
+# and serves $C2/{ws,tree,groups}.json; `create` answers create.json;
+# `terminal … send` fails when $C2/send-fails exists.
+_fake_cmux2() {
+  C2="$BATS_TEST_TMPDIR/c2"; mkdir -p "$C2"
+  cat > "$BATS_TEST_TMPDIR/cmux2" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$C2/calls.log"
+case "\$*" in
+  "workspace list --json"|"--all-sessions workspace list --json") cat "$C2/ws.json" ;;
+  "workspace list --tree --json") cat "$C2/tree.json" ;;
+  "workspace group list --json")  cat "$C2/groups.json" ;;
+  "workspace create "*)           cat "$C2/create.json" ;;
+  "workspace group create "*)     echo '{"value":{"id":"grp_new","name":"x"}}' ;;
+  "terminal "*" send "*)          [ ! -e "$C2/send-fails" ] ;;
+  "workspace "*" close"|"workspace group "*|"workspace "*" focus") exit 0 ;;
+  *) exit 1 ;;
+esac
+SH
+  chmod +x "$BATS_TEST_TMPDIR/cmux2"; : > "$C2/calls.log"
+  echo '[]' > "$C2/ws.json"; echo '[]' > "$C2/tree.json"; echo '[]' > "$C2/groups.json"
+  echo '{"value":{"workspace_id":"ws_new","terminal_id":"term_new","tab_id":"tab_new"}}' > "$C2/create.json"
+}
+
+@test "v2 spawn: create, record, then paste the launch line — in that order" {
+  source "$GROVE"
+  _fake_cmux2
+  local r="$BATS_TEST_TMPDIR/spawn"; git init -q -b main "$r"; r=$(cd "$r" && pwd -P)
+  GROVE_CMUX_DIALECT=v2
+  run grove_cmux_spawn "$BATS_TEST_TMPDIR/cmux2" feat/a /wt/a "claude" /wt/a "$r"
+  [ "$status" -eq 0 ]
+  [ "$output" = ws_new ]
+  [ "$(grove_rooms_json "$r")" = '{"ws_new":"/wt/a"}' ]
+  run cat "$C2/calls.log"
+  [ "${lines[0]}" = "workspace create --name feat/a --cwd /wt/a --json" ]
+  [[ "${lines[1]}" == "terminal term_new send --text export GROVE_WORKTREE_PATH=/wt/a GROVE_REPO_PATH=$r GROVE_VERSION="*"; claude --wait none" ]]
+  [ "${#lines[@]}" -eq 2 ]
+}
+
+@test "v2 spawn: a failed send closes the new tab and drops its record (no half-made room)" {
+  source "$GROVE"
+  _fake_cmux2; touch "$C2/send-fails"
+  local r="$BATS_TEST_TMPDIR/spawnfail"; git init -q -b main "$r"
+  GROVE_CMUX_DIALECT=v2
+  run grove_cmux_spawn "$BATS_TEST_TMPDIR/cmux2" feat/a /wt/a "claude" /wt/a "$r"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not start the agent in ws_new"* ]]
+  grep -qx 'workspace ws_new close' "$C2/calls.log"
+  [ "$(grove_rooms_json "$r")" = '{}' ]
+}
+
+@test "v2 spawn: a create reply without a workspace id fails without further calls" {
+  source "$GROVE"
+  _fake_cmux2; echo '{"code":"usage.invalid"}' > "$C2/create.json"
+  local r="$BATS_TEST_TMPDIR/spawnnoid"; git init -q -b main "$r"
+  GROVE_CMUX_DIALECT=v2
+  run grove_cmux_spawn "$BATS_TEST_TMPDIR/cmux2" feat/a /wt/a "claude" /wt/a "$r"
+  [ "$status" -eq 1 ]
+  [ "$(wc -l < "$C2/calls.log" | tr -d ' ')" = 1 ]
+}
+
+@test "v2 launch line: exports the identity, runs the launch, stays short (issue #26)" {
+  source "$GROVE"
+  local long; long="/Users/$(printf 'x%.0s' {1..60})/.worktrunk/worktrees/$(printf 'y%.0s' {1..60})/feature-branch-name"
+  local pf; pf=$(grove_prompt_tmpfile "$(printf 'p%.0s' {1..5000})")
+  local line; line=$(grove_v2_launch_line "$long" "/Users/me/repo with space" "$(GROVE_COMMAND=echo grove_build_launch "$pf")")
+  [ "${#line}" -lt 1024 ]
+  run bash -c "$line; printf '|%s|%s' \"\$GROVE_WORKTREE_PATH\" \"\$GROVE_REPO_PATH\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"|$long|/Users/me/repo with space" ]]
+  [ ! -e "$pf" ]
+}
+
+@test "v2 groups/style/close/focus: selector-first 2.0 syntax" {
+  source "$GROVE"
+  _fake_cmux2
+  echo '[{"id":"grp_a","name":"grove","color":null,"icon":null}]' > "$C2/groups.json"
+  GROVE_CMUX_DIALECT=v2
+  run grove_ensure_group "$BATS_TEST_TMPDIR/cmux2" grove /repos/grove ws_9
+  [ "$status" -eq 0 ]; [ "$output" = grp_a ]
+  run grove_ensure_group "$BATS_TEST_TMPDIR/cmux2" newrepo /repos/newrepo ws_9
+  [ "$output" = grp_new ]
+  STYLE_COLOR=x; grove_apply_style "$BATS_TEST_TMPDIR/cmux2" grp_a grove "$BATS_TEST_TMPDIR"
+  grove_cmux_close "$BATS_TEST_TMPDIR/cmux2" ws_9
+  grove_cmux_focus "$BATS_TEST_TMPDIR/cmux2" ws_9
+  run grep -v 'list' "$C2/calls.log"
+  [ "${lines[0]}" = "workspace group grp_a add --workspace ws_9" ]
+  [ "${lines[1]}" = "workspace group create --name newrepo --reuse --json" ]
+  [ "${lines[2]}" = "workspace group grp_new add --workspace ws_9" ]
+  [[ "${lines[3]}" == "workspace group grp_a update --color #"* ]]
+  [ "${lines[4]}" = "workspace group grp_a update --clear-icon" ]
+  [ "${lines[5]}" = "workspace ws_9 close" ]
+  [ "${lines[6]}" = "workspace ws_9 focus" ]
+}
+
+@test "v2 listings: all or nothing — one failed call fails the listing" {
+  source "$GROVE"
+  _fake_cmux2
+  GROVE_CMUX_DIALECT=v2
+  run grove_cmux_groups_json "$BATS_TEST_TMPDIR/cmux2"; [ "$status" -eq 0 ]
+  echo 'garbage' > "$C2/ws.json"
+  run grove_cmux_groups_json "$BATS_TEST_TMPDIR/cmux2"; [ "$status" -ne 0 ]
+  echo '{"code":"x"}' > "$C2/tree.json"
+  run grove_cmux_workspaces_json "$BATS_TEST_TMPDIR/cmux2"; [ "$status" -ne 0 ]
+}
+
+@test "rooms_prune: drops records of tabs closed in every session, keeps live ones; failed listing prunes nothing" {
+  source "$GROVE"
+  _fake_cmux2
+  local r="$BATS_TEST_TMPDIR/prune"; git init -q -b main "$r"
+  grove_room_write "$r" ws_live /wt/a
+  grove_room_write "$r" ws_dead /wt/b
+  echo 'oops' > "$C2/ws.json"
+  grove_rooms_prune "$BATS_TEST_TMPDIR/cmux2" "$r"
+  [ "$(grove_rooms_json "$r" | jq -c 'keys')" = '["ws_dead","ws_live"]' ]
+  echo '[{"id":"ws_live","session":"other"}]' > "$C2/ws.json"
+  grove_rooms_prune "$BATS_TEST_TMPDIR/cmux2" "$r"
+  [ "$(grove_rooms_json "$r" | jq -c 'keys')" = '["ws_live"]' ]
+  grep -qx -- '--all-sessions workspace list --json' "$C2/calls.log"
+}
+
+# _rm2_setup — the #49 fixture (real repo, room test/a switched to test/b,
+# wt stub) driven through a cmux 2.0 stub instead: tab ws_room titled test/a
+# in group grp_repo, its identity in a room record.
+_rm2_setup() {
+  _rm49_setup
+  _fake_cmux2
+  cp "$BATS_TEST_TMPDIR/cmux2" "$R/bin/cmux"
+  cat > "$C2/ws.json" <<'JSON'
+[{"id":"ws_head","name":"repo","group_id":"grp_repo"},
+ {"id":"ws_room","name":"test/a","group_id":"grp_repo"}]
+JSON
+  cat > "$C2/tree.json" <<JSON
+[{"id":"ws_head","name":"repo","group_id":"grp_repo","panes":[{"tabs":[{"content_kind":"terminal","cwd":"$REPO49"}]}]},
+ {"id":"ws_room","name":"test/a","group_id":"grp_repo","panes":[{"tabs":[{"content_kind":"terminal","cwd":"$WT_A"}]}]}]
+JSON
+  echo '[{"id":"grp_repo","name":"repo","color":null,"icon":null}]' > "$C2/groups.json"
+  source "$GROVE"; grove_room_write "$REPO49" ws_room "$WT_A"
+}
+_closed2() { grep -E '^workspace ws_[a-z]+ close' "$C2/calls.log" || true; }
+
+@test "rm on cmux 2.0: a switched room is found by its room record, removed by path, tab closed, record dropped" {
+  _rm2_setup
+  _grm49 test/a
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"resolved from workspace ws_room's record"* ]]
+  [ "$(grep '^remove' "$R/wt.log")" = "remove $WT_A -y" ]
+  [ "$(_closed2)" = "workspace ws_room close" ]
+  [ "$(grove_rooms_json "$REPO49")" = '{}' ]
+  run grep -c 'workspace-group\|workspace env' "$C2/calls.log"; [ "$output" = 0 ]
+}
+
+@test "rm on cmux 2.0: worktree already gone (wt merge first) → the record outlives it, orphan tab closed" {
+  _rm2_setup
+  _git49 -C "$WT_A" checkout -q test/a
+  _git49 -C "$REPO49" worktree remove --force "$WT_A"
+  # 2.0 still reports the shell's last cwd, or none — either way the record decides
+  sed -i.bak "s#\"cwd\":\"$WT_A\"#\"cwd\":\"$REPO49\"#" "$C2/tree.json"
+  _grm49 test/a
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already gone"* ]]
+  run grep -q '^remove' "$R/wt.log"; [ "$status" -ne 0 ]
+  [ "$(_closed2)" = "workspace ws_room close" ]
+}
+
+@test "rm on cmux 2.0: a renamed tab is still found by its room record (#18)" {
+  _rm2_setup
+  _git49 -C "$WT_A" checkout -q test/a
+  sed -i.bak 's/"name":"test\/a"/"name":"renamed by hand"/' "$C2/tree.json" "$C2/ws.json"
+  _grm49 test/a
+  [ "$status" -eq 0 ]
+  [ "$(_closed2)" = "workspace ws_room close" ]
+}
+
+@test "rm on cmux 2.0: a same-titled tab whose record names another live worktree is left open (#49)" {
+  _rm2_setup
+  _git49 -C "$REPO49" worktree add -q -b other "$R/wt/other" main
+  grove_room_write "$REPO49" ws_room "$R/wt/other"
+  _git49 -C "$WT_A" checkout -q test/a
+  _grm49 --path "$WT_A" test/a
+  [[ "$output" == *"belongs to worktree $R/wt/other"*"leaving it open"* ]]
+  [ -z "$(_closed2)" ]
+}

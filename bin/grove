@@ -1118,15 +1118,11 @@ grove_apply_style() {
   local cmux="$1" g="$2"
   grove_resolve_style "$3" "$4"
   if [ "$STYLE_COLOR" = "INHERIT" ]; then
-    CMUX_QUIET=1 "$cmux" workspace-group set-color "$g" >/dev/null 2>&1 || true
+    grove_cmux_group_color "$cmux" "$g"
   else
-    CMUX_QUIET=1 "$cmux" workspace-group set-color "$g" --hex "$STYLE_COLOR" >/dev/null 2>&1 || true
+    grove_cmux_group_color "$cmux" "$g" "$STYLE_COLOR"
   fi
-  if [ -n "$STYLE_ICON" ]; then
-    CMUX_QUIET=1 "$cmux" workspace-group set-icon "$g" --symbol "$STYLE_ICON" >/dev/null 2>&1 || true
-  else
-    CMUX_QUIET=1 "$cmux" workspace-group set-icon "$g" >/dev/null 2>&1 || true
-  fi
+  grove_cmux_group_icon "$cmux" "$g" "$STYLE_ICON"
 }
 
 # grove_write_style <style-root> <color> <icon> — merge into
@@ -1143,6 +1139,335 @@ grove_write_style() {
     || die "failed to update $f"
   printf '%s\n' "$out" > "$f"
   info "wrote $f"
+}
+
+# ---- cmux dialects: 0.6x (v1) and 2.0 (v2) -----------------------------------
+# cmux 2.0 replaced the CLI grove was built on (docs/design.md, "cmux 2.0 — the second CLI dialect"): no
+# `workspace-group` scope, no `workspace env`, no `create --command/--env`,
+# selector-first verbs (`workspace <id> close`), new listing shapes, and no
+# group anchors. grove keeps one code path above this layer: the matchers and
+# guards read listings in the 0.6x shape, and every cmux call goes through the
+# wrappers below, which pick the syntax for the dialect detected at the start
+# of `go`, `rm` and `restyle`. Unset means v1, so 0.6x behaviour (and every
+# helper called directly, as the unit tests do) is exactly what it was.
+GROVE_CMUX_DIALECT=""
+
+grove_cmux_v2() { [ "${GROVE_CMUX_DIALECT:-}" = v2 ]; }
+
+# grove_cmux_dialect_of <workspace-list-json> — print the dialect a
+# `workspace list --json` reply came from: a bare array is 2.0, an object
+# ({workspaces: [...]}) is 0.6x. Nothing for anything else. Pure.
+grove_cmux_dialect_of() {
+  printf '%s' "$1" | jq -r '
+    if type == "array" then "v2" elif type == "object" then "v1" else empty end
+  ' 2>/dev/null || true
+}
+
+# grove_cmux_detect <cmux> — set GROVE_CMUX_DIALECT from one live listing.
+# Must run in the caller's own shell, never inside $(...), or the setting is
+# lost with the subshell. On failure the dialect stays unset (= v1), which is
+# grove's pre-2.0 behaviour: a cmux that can't list will fail the next call
+# with the same message it always did.
+grove_cmux_detect() {
+  local out d
+  out=$(CMUX_QUIET=1 "$1" workspace list --json 2>/dev/null </dev/null) || return 1
+  d=$(grove_cmux_dialect_of "$out")
+  [ -n "$d" ] || return 1
+  GROVE_CMUX_DIALECT=$d
+}
+
+# grove_v2_groups_norm <group-list-json> <workspace-list-json> — a 2.0 group
+# listing in the 0.6x shape. 2.0 groups have no anchor (a group is its own
+# sidebar header), so anchor_workspace_ref is null and every anchor guard is a
+# no-op; membership comes from each workspace's group_id. Non-array input fails
+# (exit non-zero) so the caller treats it as a failed listing. Pure.
+grove_v2_groups_norm() {
+  printf '%s' "$1" | jq -c --argjson ws "$2" '
+    if type != "array" or ($ws | type) != "array" then error("not a cmux 2.0 listing") else . end
+    | { groups: [ .[] | .id as $g
+        | { ref: .id, name, anchor_workspace_ref: null,
+            member_workspace_refs: [ $ws[] | select(.group_id == $g) | .id ],
+            custom_color: .color, icon_symbol: .icon } ] }
+  ' 2>/dev/null
+}
+
+# grove_v2_workspaces_norm <tree-json> <rooms-json> — a 2.0
+# `workspace list --tree --json` reply in the 0.6x shape. current_directory is
+# the live cwd of the first terminal tab across the workspace's panes
+# (conversation and browser tabs have none); grove_worktree_path is the room
+# record keyed by the tab id (<rooms-json> = {ws_id: path}), the 2.0 stand-in
+# for the GROVE_WORKTREE_PATH env stamp. Cloud rows are skipped. Non-array
+# input fails. Pure.
+grove_v2_workspaces_norm() {
+  printf '%s' "$1" | jq -c --argjson rooms "$2" '
+    if type != "array" then error("not a cmux 2.0 listing") else . end
+    | { workspaces: [ .[] | select((.origin // "") != "cloud")
+        | { ref: .id, title: .name,
+            current_directory: (first(.panes[]?.tabs[]?
+                                      | select(.content_kind == "terminal" and (.cwd // "") != "")
+                                      | .cwd) // null),
+            grove_worktree_path: ($rooms[.id] // null) } ] }
+  ' 2>/dev/null
+}
+
+# ---- room records (cmux 2.0 only) ---------------------------------------------
+# 2.0 can neither set nor read a workspace's env, so the GROVE_WORKTREE_PATH
+# stamp (issue #18) moves to a file grove owns: one per room, keyed by the cmux
+# tab id, in the repo's shared git dir — <git-common-dir>/grove/rooms/<ws_id>,
+# holding the room's canonical worktree path. The shared git dir (not the
+# per-worktree .git/worktrees/<name>/) because the record must OUTLIVE the
+# worktree: `grove rm` after `wt merge` closes the orphan tab only because the
+# record still names the vanished path (the `gone` rung). It is private to git
+# (never a change, no .gitignore entry), invisible in cmux's sidebar and out
+# of reach of the agents running there. Read as plain text, never sourced.
+
+# grove_rooms_dir <repo-dir> — print the absolute room-record directory.
+grove_rooms_dir() {
+  local c
+  c=$(git -C "$1" rev-parse --git-common-dir 2>/dev/null) || return 1
+  c=$(cd "$1" 2>/dev/null && cd "$c" 2>/dev/null && pwd -P) || return 1
+  printf '%s/grove/rooms\n' "$c"
+}
+
+# grove_room_id_ok <id> — a cmux 2.0 workspace id, safe as a file name.
+grove_room_id_ok() {
+  case "$1" in ws_*/*|ws_*..*) return 1 ;; ws_?*) return 0 ;; *) return 1 ;; esac
+}
+
+# grove_rooms_json <repo-dir> — print the repo's room records as {ws_id: path}.
+# No repo, no directory, no records → {}. A record that can't be read or holds
+# no absolute path is warned about and skipped: one bad file makes only its
+# own tab unstamped, never the whole listing.
+grove_rooms_json() {
+  local dir f id p json='{}'
+  [ -n "${1:-}" ] && dir=$(grove_rooms_dir "$1") && [ -d "$dir" ] \
+    || { printf '{}'; return 0; }
+  for f in "$dir"/ws_*; do
+    [ -e "$f" ] || continue
+    id=${f##*/}
+    p=$(head -n 1 -- "$f" 2>/dev/null) || p=""
+    case "$p" in
+      /*) json=$(jq -c --arg k "$id" --arg v "$p" '.[$k] = $v' <<<"$json") ;;
+      *)  warn "ignoring unreadable room record $f" ;;
+    esac
+  done
+  printf '%s' "$json"
+}
+
+# grove_room_write <repo-dir> <ws_id> <canon-path> — record that tab <ws_id> is
+# the room for worktree <canon-path>. Written via a temp file + mv so a reader
+# never sees half a record.
+grove_room_write() {
+  local dir tmp
+  grove_room_id_ok "$2" || return 1
+  dir=$(grove_rooms_dir "$1") || return 1
+  mkdir -p -- "$dir" || return 1
+  tmp=$(mktemp "$dir/.tmp.XXXXXX") || return 1
+  if ! { printf '%s\n' "$3" > "$tmp" && mv -f -- "$tmp" "$dir/$2"; }; then
+    rm -f -- "$tmp"; return 1
+  fi
+}
+
+# grove_room_delete <repo-dir> <ws_id> — drop tab <ws_id>'s record, if any.
+grove_room_delete() {
+  local dir
+  grove_room_id_ok "$2" || return 0
+  dir=$(grove_rooms_dir "$1") || return 0
+  rm -f -- "$dir/$2"
+}
+
+# grove_rooms_prune <cmux> <repo-dir> — drop the records of tabs that no longer
+# exist in ANY local cmux session (closed by hand), so they don't pile up. The
+# listing spans every session because a record for a live tab in another
+# session is still valid; if that listing fails, nothing is pruned.
+grove_rooms_prune() {
+  local dir live f id
+  dir=$(grove_rooms_dir "$2") && [ -d "$dir" ] || return 0
+  live=$(CMUX_QUIET=1 "$1" --all-sessions workspace list --json 2>/dev/null </dev/null \
+         | jq -r 'if type == "array" then .[].id else error("shape") end' 2>/dev/null) \
+    || return 0
+  [ -n "$live" ] || return 0
+  for f in "$dir"/ws_*; do
+    [ -e "$f" ] || continue
+    id=${f##*/}
+    grep -Fxq -- "$id" <<<"$live" || rm -f -- "$f"
+  done
+}
+
+# ---- cmux wrappers (one per verb grove uses) ----------------------------------
+
+# grove_cmux_groups_json <cmux> — the group listing, 0.6x shape. Exit 1 when
+# any call it needs fails (2.0 needs two): never a partial listing.
+grove_cmux_groups_json() {
+  if grove_cmux_v2; then
+    local g w
+    g=$(CMUX_QUIET=1 "$1" workspace group list --json 2>/dev/null </dev/null) || return 1
+    w=$(CMUX_QUIET=1 "$1" workspace list --json 2>/dev/null </dev/null)       || return 1
+    grove_v2_groups_norm "$g" "$w"
+  else
+    CMUX_QUIET=1 "$1" workspace-group list --json 2>/dev/null </dev/null
+  fi
+}
+
+# grove_cmux_workspaces_json <cmux> — the workspace listing, 0.6x shape. On
+# 2.0 it carries each tab's room record as grove_worktree_path, read from
+# $REPO_PATH's git dir NOW: `grove rm` removes the worktree before it closes
+# the tab, so every later stamp read must come from this listing.
+grove_cmux_workspaces_json() {
+  if grove_cmux_v2; then
+    local t
+    t=$(CMUX_QUIET=1 "$1" workspace list --tree --json 2>/dev/null </dev/null) || return 1
+    grove_v2_workspaces_norm "$t" "$(grove_rooms_json "${REPO_PATH:-}")"
+  else
+    CMUX_QUIET=1 "$1" workspace list --json 2>/dev/null </dev/null
+  fi
+}
+
+# grove_cmux_group_find <cmux> <repo> — print the ref of the group named
+# <repo>, or nothing.
+grove_cmux_group_find() {
+  local groups
+  groups=$(grove_cmux_groups_json "$1") || return 0
+  grove_group_ref "$groups" "$2"
+}
+
+# grove_cmux_group_create <cmux> <repo> <repo-path> — create the repo's group
+# and print its ref. 0.6x: anchor-only at the main checkout (see
+# grove_ensure_group). 2.0: groups have their own header, so no workspace is
+# made; --reuse returns the existing group of that name instead of a twin.
+grove_cmux_group_create() {
+  if grove_cmux_v2; then
+    CMUX_QUIET=1 "$1" workspace group create --name "$2" --reuse --json 2>/dev/null </dev/null \
+      | jq -r '.value.id // empty' 2>/dev/null
+  else
+    CMUX_QUIET=1 "$1" workspace-group create --name "$2" --cwd "$3" --json 2>/dev/null </dev/null \
+      | jq -r '.group.ref // empty' 2>/dev/null
+  fi
+}
+
+# grove_cmux_group_add <cmux> <group-ref> <ws-ref> — file a workspace in a group.
+grove_cmux_group_add() {
+  if grove_cmux_v2; then
+    CMUX_QUIET=1 "$1" workspace group "$2" add --workspace "$3" >/dev/null 2>&1 </dev/null
+  else
+    CMUX_QUIET=1 "$1" workspace-group add --group "$2" --workspace "$3" >/dev/null 2>&1 </dev/null
+  fi
+}
+
+# grove_cmux_group_color <cmux> <group-ref> [#RRGGBB] — set the group's color,
+# or clear it when none is given. Best effort, like all styling.
+grove_cmux_group_color() {
+  if grove_cmux_v2; then
+    if [ -n "${3:-}" ]; then
+      CMUX_QUIET=1 "$1" workspace group "$2" update --color "$3" >/dev/null 2>&1 </dev/null || true
+    else
+      CMUX_QUIET=1 "$1" workspace group "$2" update --clear-color >/dev/null 2>&1 </dev/null || true
+    fi
+  elif [ -n "${3:-}" ]; then
+    CMUX_QUIET=1 "$1" workspace-group set-color "$2" --hex "$3" >/dev/null 2>&1 </dev/null || true
+  else
+    CMUX_QUIET=1 "$1" workspace-group set-color "$2" >/dev/null 2>&1 </dev/null || true
+  fi
+}
+
+# grove_cmux_group_icon <cmux> <group-ref> [symbol] — set or clear the icon.
+grove_cmux_group_icon() {
+  if grove_cmux_v2; then
+    if [ -n "${3:-}" ]; then
+      CMUX_QUIET=1 "$1" workspace group "$2" update --icon "$3" >/dev/null 2>&1 </dev/null || true
+    else
+      CMUX_QUIET=1 "$1" workspace group "$2" update --clear-icon >/dev/null 2>&1 </dev/null || true
+    fi
+  elif [ -n "${3:-}" ]; then
+    CMUX_QUIET=1 "$1" workspace-group set-icon "$2" --symbol "$3" >/dev/null 2>&1 </dev/null || true
+  else
+    CMUX_QUIET=1 "$1" workspace-group set-icon "$2" >/dev/null 2>&1 </dev/null || true
+  fi
+}
+
+# grove_cmux_focus <cmux> <ws-ref> — bring the workspace forward. Best effort.
+grove_cmux_focus() {
+  if grove_cmux_v2; then
+    CMUX_QUIET=1 "$1" workspace "$2" focus >/dev/null 2>&1 </dev/null || true
+  else
+    CMUX_QUIET=1 "$1" workspace select "$2" >/dev/null 2>&1 </dev/null || true
+  fi
+}
+
+# grove_cmux_close <cmux> <ws-ref> — close a workspace; on failure print
+# cmux's own error text and exit 1. 0.6x: --force first, since 0.65 refuses a
+# tab with a running process (`confirmation_required`) unless forced; 0.64
+# accepts and ignores the flag; a cmux old enough to reject it gets the plain
+# retry. 2.0 closes a busy tab without a flag.
+grove_cmux_close() {
+  local out
+  if grove_cmux_v2; then
+    out=$(CMUX_QUIET=1 "$1" workspace "$2" close 2>&1 </dev/null) && return 0
+  else
+    out=$(CMUX_QUIET=1 "$1" workspace close "$2" --force 2>&1 </dev/null) && return 0
+    out=$(CMUX_QUIET=1 "$1" workspace close "$2" 2>&1 </dev/null) && return 0
+  fi
+  printf '%s' "$out"
+  return 1
+}
+
+# grove_v2_launch_line <canon-wt> <canon-repo> <launch> — the line typed into a
+# 2.0 room's shell: the GROVE_* identity exported first (2.0 has no per-
+# workspace env, so this is how the shell and the agent still get it; a tab
+# added to the room later does not), then the launch. %q-quoted, so it
+# assumes a POSIX-style shell, as the launch line itself always has.
+grove_v2_launch_line() {
+  printf 'export GROVE_WORKTREE_PATH=%q GROVE_REPO_PATH=%q GROVE_VERSION=%q; %s' \
+    "$1" "$2" "$GROVE_VERSION" "$3"
+}
+
+# grove_cmux_spawn <cmux> <branch> <wtpath> <launch> <canon-wt> <canon-repo> —
+# create the room's workspace and start the agent in it; print its ref.
+# 0.6x: one `workspace create` that stamps the GROVE_* env and types <launch>.
+# 2.0: create a plain login-shell workspace, write the room record, then paste
+# the launch line into its terminal (direnv hooks run; the tab outlives the
+# agent, as with --command). Not atomic on 2.0, so on any later failure the
+# new workspace is closed and its record dropped: a half-made room would
+# otherwise block the next `grove go` at the attach gate. Exit 1 on failure.
+grove_cmux_spawn() {
+  local cmux="$1" branch="$2" wtpath="$3" launch="$4" canon_wt="$5" canon_repo="$6"
+  local out ws term
+  if ! grove_cmux_v2; then
+    ws=$(CMUX_QUIET=1 "$cmux" workspace create \
+          --cwd "$wtpath" --name "$branch" --command "$launch" \
+          --env "GROVE_WORKTREE_PATH=$canon_wt" \
+          --env "GROVE_REPO_PATH=$canon_repo" \
+          --env "GROVE_VERSION=$GROVE_VERSION" \
+          --json \
+          | jq -r '.workspace_ref')
+    { [ -n "$ws" ] && [ "$ws" != "null" ]; } || return 1
+    printf '%s\n' "$ws"
+    return 0
+  fi
+  out=$(CMUX_QUIET=1 "$cmux" workspace create --name "$branch" --cwd "$wtpath" --json 2>/dev/null </dev/null) \
+    || return 1
+  ws=$(jq -r '.value.workspace_id // empty' <<<"$out" 2>/dev/null) || ws=""
+  term=$(jq -r '.value.terminal_id // empty' <<<"$out" 2>/dev/null) || term=""
+  grove_room_id_ok "$ws" || return 1
+  if [ -z "$term" ]; then
+    warn "cmux created $ws without a terminal — closing it"
+    grove_cmux_close "$cmux" "$ws" >/dev/null || true
+    return 1
+  fi
+  if ! grove_room_write "$canon_repo" "$ws" "$canon_wt"; then
+    warn "could not write the room record for $ws — closing it"
+    grove_cmux_close "$cmux" "$ws" >/dev/null || true
+    return 1
+  fi
+  if ! CMUX_QUIET=1 "$cmux" terminal "$term" send \
+         --text "$(grove_v2_launch_line "$canon_wt" "$canon_repo" "$launch")" \
+         --wait none >/dev/null 2>&1 </dev/null; then
+    warn "could not start the agent in $ws — closing it"
+    grove_cmux_close "$cmux" "$ws" >/dev/null || true
+    grove_room_delete "$canon_repo" "$ws"
+    return 1
+  fi
+  printf '%s\n' "$ws"
 }
 
 # ---- worktree / cmux resolution ---------------------------------------------
@@ -1283,15 +1608,14 @@ grove_env_sweep_refs() {
 # adopted — env is create-time-only) and failed env reads are
 # skipped, so both cases degrade to today's fail-safe no-match.
 grove_env_ref_sweep() {
-  local cmux="$1" groups="$2" workspaces="$3" repo="$4" path="$5" ref envjson wpath
+  local cmux="$1" groups="$2" workspaces="$3" repo="$4" path="$5" ref wpath
   [ -n "$path" ] || return 0
   while IFS= read -r ref; do
     [ -n "$ref" ] || continue
-    # </dev/null: the call must not inherit the loop's ref stream as stdin — a
-    # stdin-draining cmux would silently truncate the sweep to its first member.
-    envjson=$(CMUX_QUIET=1 "$cmux" workspace env "$ref" --json 2>/dev/null </dev/null) || continue
-    wpath=$(printf '%s' "$envjson" \
-            | jq -r '.env.GROVE_WORKTREE_PATH // empty' 2>/dev/null) || continue
+    # grove_ws_stamp's cmux call reads </dev/null: it must not inherit the
+    # loop's ref stream as stdin — a stdin-draining cmux would silently
+    # truncate the sweep to its first member.
+    wpath=$(grove_ws_stamp "$cmux" "$ref" "$workspaces")
     if [ "$wpath" = "$path" ]; then
       printf '%s\n' "$ref"
       return 0
@@ -1325,8 +1649,8 @@ grove_workspace_for() {
 # (title first, env-stamp fallback when a canon-path is given).
 grove_attached_workspace_ref() {
   local cmux="$1" repo="$2" branch="$3" path="${4:-}" groups workspaces
-  groups=$(CMUX_QUIET=1 "$cmux" workspace-group list --json 2>/dev/null)   || return 1
-  workspaces=$(CMUX_QUIET=1 "$cmux" workspace list --json 2>/dev/null)     || return 1
+  groups=$(grove_cmux_groups_json "$cmux")         || return 1
+  workspaces=$(grove_cmux_workspaces_json "$cmux") || return 1
   grove_workspace_for "$cmux" "$groups" "$workspaces" "$repo" "$branch" "$path"
 }
 
@@ -1363,8 +1687,8 @@ grove_orphan_candidates() {
 grove_adopt_orphans() {
   local cmux="$1" repo="$2" gid="$3" canon_repo="$4"
   local groups workspaces wt_paths p canon
-  groups=$(CMUX_QUIET=1 "$cmux" workspace-group list --json 2>/dev/null)  || return 0
-  workspaces=$(CMUX_QUIET=1 "$cmux" workspace list --json 2>/dev/null)    || return 0
+  groups=$(grove_cmux_groups_json "$cmux")         || return 0
+  workspaces=$(grove_cmux_workspaces_json "$cmux") || return 0
   wt_paths=$(grove_worktrees 2>/dev/null | jq -r '.path' 2>/dev/null) || return 0
   # Canonical paths of this repo's linked worktrees (main checkout excluded).
   local paths=()
@@ -1381,7 +1705,7 @@ grove_adopt_orphans() {
     canon=$(cd "$dir" 2>/dev/null && pwd -P) || continue
     for p in "${paths[@]}"; do
       [ "$canon" = "$p" ] || continue
-      if CMUX_QUIET=1 "$cmux" workspace-group add --group "$gid" --workspace "$ref" >/dev/null 2>&1 </dev/null; then
+      if grove_cmux_group_add "$cmux" "$gid" "$ref"; then
         info "adopted orphaned workspace ${_c_bld}$ref${_c_rst} into group '$repo'"
       else
         warn "could not adopt orphaned workspace $ref into group '$repo'"
@@ -1400,17 +1724,16 @@ grove_adopt_orphans() {
 # workspace to anchor instead of filing it under a fresh header, so the spawned
 # worktree tab became the group header itself and the sidebar showed a group
 # with no child row (issue #47). The two-step form behaves the same on both.
+# On cmux 2.0 a group has no anchor and no header workspace: the group is its
+# own sidebar row, so it's created by name alone (grove_cmux_group_create).
 grove_ensure_group() {
   local cmux="$1" repo="$2" repo_path="$3" ws="$4" gid
-  gid=$(CMUX_QUIET=1 "$cmux" workspace-group list --json 2>/dev/null \
-        | jq -r --arg n "$repo" 'first((.groups // [])[] | select(.name==$n) | .ref) // empty')
+  gid=$(grove_cmux_group_find "$cmux" "$repo")
   if [ -z "$gid" ]; then
-    gid=$(CMUX_QUIET=1 "$cmux" workspace-group create \
-            --name "$repo" --cwd "$repo_path" --json 2>/dev/null \
-          | jq -r '.group.ref // empty')
+    gid=$(grove_cmux_group_create "$cmux" "$repo" "$repo_path")
     { [ -n "$gid" ] && [ "$gid" != "null" ]; } || return 1
   fi
-  CMUX_QUIET=1 "$cmux" workspace-group add --group "$gid" --workspace "$ws" >/dev/null 2>&1 \
+  grove_cmux_group_add "$cmux" "$gid" "$ws" \
     || warn "could not file $ws under group '$repo'"
   printf '%s\n' "$gid"
 }
@@ -1453,7 +1776,8 @@ grove_member_at_cwd() {
 # grove_reanchor_group <cmux> <groups-json> <workspaces-json> <repo> <repo-path>
 # <avoid-ref> — re-anchor the repo's cmux group onto the repo-header workspace at
 # the main checkout (mirroring how `grove go` anchors groups at creation), so
-# closing <avoid-ref> can no longer dissolve the group. Prefers a member already
+# closing <avoid-ref> can no longer dissolve the group. cmux 0.6x only: 2.0 has
+# no anchors, its normalized listing reports none, so `grove rm` never gets here. Prefers a member already
 # at the main checkout; otherwise creates the header workspace and files it under
 # the group. Exit 0 only when a fresh listing confirms the anchor actually moved.
 grove_reanchor_group() {
@@ -1540,6 +1864,9 @@ grove_go() {
   local CMUX; CMUX=$(grove_cmux) || die "cmux CLI not found — see 'grove doctor'"
 
   grove_repo_identity
+  # Which cmux CLI (0.6x or 2.0): every cmux call below goes through the
+  # wrappers, which read this. Unset on failure = 0.6x, today's behaviour.
+  grove_cmux_detect "$CMUX" || true
 
   # 1. Fail-fast cmux gate (before writing anything): if a workspace in this
   #    repo's group is already attached to <branch>, stop — never spawn a
@@ -1621,15 +1948,11 @@ grove_go() {
   #    survives both), GROVE_REPO_PATH/GROVE_VERSION are provenance. Create
   #    time is the only chance — cmux has no post-hoc env setter — and every
   #    shell in the tab inherits the vars (usable by user scripts/hooks).
+  #    On cmux 2.0, which has no workspace env, the stamp is a room record in
+  #    the repo's git dir and the GROVE_* vars are exported on the typed line
+  #    (grove_cmux_spawn).
   local ws
-  ws=$(CMUX_QUIET=1 "$CMUX" workspace create \
-        --cwd "$wtpath" --name "$branch" --command "$launch" \
-        --env "GROVE_WORKTREE_PATH=$canon_wt" \
-        --env "GROVE_REPO_PATH=$canon_repo" \
-        --env "GROVE_VERSION=$GROVE_VERSION" \
-        --json \
-        | jq -r '.workspace_ref')
-  if ! { [ -n "$ws" ] && [ "$ws" != "null" ]; }; then
+  if ! ws=$(grove_cmux_spawn "$CMUX" "$branch" "$wtpath" "$launch" "$canon_wt" "$canon_repo"); then
     [ -n "$pfile" ] && rm -f -- "$pfile"
     die "cmux workspace create failed"
   fi
@@ -1650,7 +1973,10 @@ grove_go() {
   { [ -n "$gid" ] && [ "$gid" != "null" ]; } \
     && grove_apply_style "$CMUX" "$gid" "$REPO" "$WORKTREE_ROOT"
 
-  CMUX_QUIET=1 "$CMUX" workspace select "$ws" >/dev/null 2>&1 || true
+  # 10. On cmux 2.0, drop the room records of tabs closed by hand.
+  if grove_cmux_v2; then grove_rooms_prune "$CMUX" "$canon_repo"; fi
+
+  grove_cmux_focus "$CMUX" "$ws"
   info "spawned ${_c_bld}$ws${_c_rst} ($branch) under group '${_c_bld}$REPO${_c_rst}'"
   printf '%s\n' "$wtpath"
 }
@@ -1718,9 +2044,17 @@ grove_ws_field() {
     'first((.workspaces // [])[] | select(.ref==$r) | .[$f] // empty) // empty' 2>/dev/null
 }
 
-# grove_ws_stamp <cmux> <ref> — print workspace <ref>'s GROVE_WORKTREE_PATH
-# stamp, or nothing (unstamped, or the env read failed).
+# grove_ws_stamp <cmux> <ref> <workspaces-json> — print workspace <ref>'s
+# GROVE_WORKTREE_PATH stamp, or nothing (unstamped, or the read failed). cmux
+# 0.6x: a live `workspace env` read. cmux 2.0: the room record carried in the
+# listing (grove_cmux_workspaces_json) — never a re-read of the record file:
+# the listing is taken before `grove rm` removes anything, and later reads
+# must see the room as it was then.
 grove_ws_stamp() {
+  if grove_cmux_v2; then
+    grove_ws_field "${3:-}" "$2" grove_worktree_path
+    return 0
+  fi
   CMUX_QUIET=1 "$1" workspace env "$2" --json 2>/dev/null </dev/null \
     | jq -r '.env.GROVE_WORKTREE_PATH // empty' 2>/dev/null || true
 }
@@ -1737,7 +2071,7 @@ grove_room_record() {
   local cmux="$1" groups="$2" workspaces="$3" repo="$4" branch="$5" ref p
   ref=$(grove_ref_in_group "$groups" "$workspaces" "$repo" "$branch")
   [ -n "$ref" ] || return 0
-  p=$(grove_ws_stamp "$cmux" "$ref")
+  p=$(grove_ws_stamp "$cmux" "$ref" "$workspaces")
   if [ -n "$p" ]; then printf '%s\tenv\t%s\n' "$ref" "$p"; return 0; fi
   p=$(grove_ws_field "$workspaces" "$ref" current_directory)
   if [ -n "$p" ]; then printf '%s\tcwd\t%s\n' "$ref" "$p"; return 0; fi
@@ -1955,9 +2289,9 @@ grove_rm() {
   # remove) and the tab close at the end both need them, and removing a
   # worktree changes nothing cmux reports.
   local groups workspaces groups_ok=1
-  groups=$(CMUX_QUIET=1 "$CMUX" workspace-group list --json 2>/dev/null) \
-    || { groups='{}'; groups_ok=0; }
-  workspaces=$(CMUX_QUIET=1 "$CMUX" workspace list --json 2>/dev/null)   || workspaces='{}'
+  grove_cmux_detect "$CMUX" || true
+  groups=$(grove_cmux_groups_json "$CMUX") || { groups='{}'; groups_ok=0; }
+  workspaces=$(grove_cmux_workspaces_json "$CMUX") || workspaces='{}'
 
   # No <branch> and no --path: the room you're standing in (matches
   # `wt remove`'s "current" default), so `grove rm` from inside the worktree
@@ -2199,7 +2533,7 @@ grove_rm() {
     # room by that name lives elsewhere). Closing it would orphan that room.
     # The record rung already proved its own tab's stamp, so skip the env read.
     if [ -n "$canon_wt" ] && { [ "$src" != record ] || [ "$ws" != "$rec_ref" ]; }; then
-      local stamp; stamp=$(grove_ws_stamp "$CMUX" "$ws")
+      local stamp; stamp=$(grove_ws_stamp "$CMUX" "$ws" "$workspaces")
       if [ -n "$stamp" ] && [ "$stamp" != "$canon_wt" ] \
          && grove_registered_worktree "$REPO_PATH" "$stamp"; then
         warn "workspace $ws ($label) belongs to worktree $stamp, which still exists — leaving it open"
@@ -2266,10 +2600,13 @@ grove_rm() {
     fi
     info "closing workspace ${_c_bld}$ws${_c_rst} ($label$away)…"
     local close_out
-    close_out=$(CMUX_QUIET=1 "$CMUX" workspace close "$ws" --force 2>&1) \
-      || close_out=$(CMUX_QUIET=1 "$CMUX" workspace close "$ws" 2>&1) \
-      || { close_out=${close_out//$'\n'/ }
-           warn "could not close workspace $ws: ${close_out:-no error text from cmux (already gone?)}"; }
+    if close_out=$(grove_cmux_close "$CMUX" "$ws"); then
+      # The room is gone, so is its record (cmux 2.0; a no-op otherwise).
+      if grove_cmux_v2; then grove_room_delete "$REPO_PATH" "$ws"; fi
+    else
+      close_out=${close_out//$'\n'/ }
+      warn "could not close workspace $ws: ${close_out:-no error text from cmux (already gone?)}"
+    fi
   else
     info "no cmux workspace attached to '$label'"
   fi
@@ -2314,9 +2651,9 @@ grove_restyle() {
   { [ "$color_set" = 1 ] || [ "$icon_set" = 1 ]; } \
     && grove_write_style "$WORKTREE_ROOT" "$set_color" "$set_icon"
 
+  grove_cmux_detect "$CMUX" || true
   local gid
-  gid=$(CMUX_QUIET=1 "$CMUX" workspace-group list --json \
-        | jq -r --arg n "$REPO" 'first(.groups[] | select(.name==$n) | .ref) // empty')
+  gid=$(grove_cmux_group_find "$CMUX" "$REPO")
   [ -n "$gid" ] || { warn "no cmux group for '$REPO' yet — run 'grove go' first"; return 0; }
 
   grove_apply_style "$CMUX" "$gid" "$REPO" "$WORKTREE_ROOT"
@@ -2509,6 +2846,17 @@ grove_doctor() {
     printf '\n%sSynced paths%s %s(from %s)%s\n' \
       "$_c_bld" "$_c_rst" "$_c_dim" "${main:-?}" "$_c_rst"
     grove_sync_list "$main" "$wtroot" || ok=1
+  fi
+
+  # Which cmux CLI grove will drive (docs/design.md, "cmux 2.0 — the second CLI dialect"). Silent when cmux
+  # can't be reached: the cmux CLI row above already says so.
+  local dcmux
+  if dcmux=$(grove_cmux) && grove_cmux_detect "$dcmux"; then
+    if grove_cmux_v2; then
+      printf '\n%s✓ cmux 2.0 CLI%s\n' "$_c_grn" "$_c_rst"
+    else
+      printf '\n%s✓ cmux 0.6x CLI%s\n' "$_c_grn" "$_c_rst"
+    fi
   fi
 
   [ -n "${CMUX_WORKSPACE_ID:-}" ] \
