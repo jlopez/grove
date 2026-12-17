@@ -65,7 +65,9 @@ whole dance.
    from the main checkout into the worktree, *before* the workspace exists so the agent's
    first command already sees them. See
    [Synced untracked paths](#synced-untracked-paths--syncpaths) below.
-5. **Spawn the workspace** — `cmux workspace create --cwd <wt> --command <launch> --json`.
+5. **Spawn the workspace** — `cmux workspace create --cwd <wt> --command <launch> --json`
+   (cmux 0.6x; on 2.0, create then paste the line into the new shell — see
+   [cmux 2.0](#cmux-20--the-second-cli-dialect)).
    cmux *types* the launch line into the new pty, whose canonical-mode input buffer caps a
    line at ~1KB — so the prompt never rides the line itself (issue #26). A non-empty prompt
    is written to a private `mktemp` file outside the worktree (kept clean for `wt remove`),
@@ -265,7 +267,9 @@ now-orphaned tab (and no-ops the already-gone worktree).
 ## cmux CLI contract (reverse-engineered)
 
 The cmux binary lives at `/Applications/cmux.app/Contents/Resources/bin/cmux` (grove
-auto-detects it; override with `GROVE_CMUX`). Relevant JSON shapes:
+auto-detects it; override with `GROVE_CMUX`). This section is the **cmux 0.6x** contract;
+cmux 2.0 rewrote the CLI, and grove drives it through an adapter — see
+[cmux 2.0 — the second CLI dialect](#cmux-20--the-second-cli-dialect). Relevant JSON shapes:
 
 | Command | Returns | grove reads |
 |---|---|---|
@@ -284,7 +288,10 @@ shell), `--env KEY=VALUE`, `--env-file`, `--json`, `--focus`.
 ### Workspace identity — the `GROVE_*` env stamp
 
 Every workspace `grove go` **creates** is stamped with per-workspace env
-(`workspace create --env`, issue #18). Env persists in cmux's session manifest — it
+(`workspace create --env`, issue #18). On cmux 2.0, which has no workspace env, the same
+stamp is a room record in the repo's git dir (see
+[cmux 2.0](#cmux-20--the-second-cli-dialect)); everything below about how the stamp is
+*used* holds for both. Env persists in cmux's session manifest — it
 survives app restart, daemon restart, and session restore — but is **create-time only**:
 cmux has no post-hoc env setter, so workspaces grove *reused or adopted* (and legacy or
 UI-created tabs) can never be backfilled.
@@ -320,6 +327,9 @@ close-target lookup):
    workspaces (legacy, UI-created, reused/adopted).
 
 ### Groups, anchors, styling
+
+(cmux 0.6x. cmux 2.0 groups have no anchor; see
+[cmux 2.0](#cmux-20--the-second-cli-dialect).)
 
 - **Groups are explicit and fully scriptable** — NOT auto-derived from directory.
   Managed via `cmux workspace-group {create,add,remove,new-workspace,set-color,set-icon,
@@ -417,6 +427,97 @@ do **not** need a shared parent folder. The main checkout can stay wherever it i
 any per-directory env intact), worktrees can live anywhere (e.g. a hidden
 `~/.worktrunk/worktrees/<repo>/<branch>`), and they still share one sidebar group because
 grove adds them explicitly.
+
+### cmux 2.0 — the second CLI dialect
+
+cmux 2.0 (`cmux-next`, same `/Applications/cmux.app` bundle path) replaced the CLI that the
+sections above describe. grove supports both: everything above is the **0.6x dialect**
+(0.64/0.65) and still runs unchanged there; this section is the **2.0 dialect** (verified
+on 2.0.0, edc33293b4f). What changed, against what grove used:
+
+| grove call (0.6x) | cmux 2.0 |
+|---|---|
+| `workspace-group list/create/add/set-color/set-icon/set-anchor` | gone; `workspace-group <verb>` is now a set of app UI actions (`list` fails `usage.invalid`). Groups live under `workspace group …` |
+| `workspace list --json` → `{workspaces: [{ref, title, current_directory}]}` | bare array `[{id: "ws_…", name, group_id, group_name, extra, …}]`, no cwd; `--tree` adds `panes[].tabs[]` with each terminal tab's live `cwd` |
+| `workspace create --command --env --json` → `.workspace_ref` | no `--command`, no `--env`; `--json` → `.value.workspace_id`, `.value.terminal_id`. `--shell` *replaces* the login shell and the tab closes when it exits |
+| `workspace env <ref>` | gone: a workspace's env can be neither set nor read |
+| `workspace close <ref> [--force]`, `workspace select <ref>` | `workspace <id> close`, `workspace <id> focus` (selector first); a busy tab closes without a flag |
+| group anchors | none: a group is its own sidebar header; `workspace group list` → `[{id, name, color, icon}]`, membership is each workspace's `group_id`; `group <g> delete` ungroups its members |
+
+**One adapter, two dialects.** The pure jq matchers (title match, sweep order, orphan
+candidates, anchor checks) read listings in the 0.6x shape and are untouched. Under them:
+
+- **Detection** — `grove_cmux_detect` runs `workspace list --json` once at the start of
+  `go`, `rm` and `restyle` (in their own shell, never inside `$(...)`, where the setting
+  would be lost) and classifies by shape: array → 2.0, object → 0.6x. Unset (detection
+  failed, or a helper called directly, as the unit tests do) means 0.6x, which is grove's
+  pre-2.0 behaviour exactly.
+- **Listings normalized to the 0.6x shape** — `grove_cmux_groups_json` /
+  `grove_cmux_workspaces_json`. On 2.0, groups get `anchor_workspace_ref: null` and
+  `member_workspace_refs` from each workspace's `group_id`; workspaces get `title` from
+  `name`, `current_directory` from the first terminal tab across panes (conversation and
+  browser tabs have none; Cloud rows are skipped), and `grove_worktree_path` from the room
+  record (below). **All or nothing:** if any cmux call a listing needs fails, the listing
+  fails and takes grove's existing listing-failed paths, so a half-read never looks like
+  "unstamped". With no anchors reported, the anchor guards and `grove_reanchor_group` in
+  `grove rm` are unreachable on 2.0 — correct, since 2.0 has no group to dissolve.
+- **One wrapper per verb** (`grove_cmux_spawn`, `_group_create`, `_group_add`,
+  `_group_color`, `_group_icon`, `_close`, `_focus`). Outside them only the room-record
+  upkeep (prune in `go`, delete in `rm`) checks the dialect. The 0.6x side of each wrapper
+  issues the same cmux call grove made before.
+
+**Spawn on 2.0** (`grove_cmux_spawn`): `workspace create --name <branch> --cwd <wt>` makes a
+plain login-shell tab; grove writes the room record; then `terminal <id> send --text <line>`
+pastes the launch line into that shell, the 2.0 equivalent of `--command` (direnv hooks
+run, and the tab outlives the agent; `--shell` would close it). The line is
+`export GROVE_WORKTREE_PATH=… GROVE_REPO_PATH=… GROVE_VERSION=…; <launch>`, so the shell
+and the agent still get the identity — but, unlike 0.6x's workspace env, a tab added to
+the room later does not. The prompt still travels by temp file (#26); a test keeps the line
+under the 1KB canonical-mode cap (cheap insurance: `send` pastes, but the line is typed
+before the shell's prompt is up). 2.0's spawn is not atomic, so if the record or the send
+fails, grove closes the new tab and drops its record before dying: a half-made room would
+otherwise trip the attach gate on the next `grove go`. Filing under the group follows, as on
+0.6x. `create --name` marks the name user-set (`extra.name_source: user`), so 2.0's
+auto-naming leaves the room's title alone.
+
+**Room records — the 2.0 identity stamp.** 2.0 cannot hold the `GROVE_WORKTREE_PATH` stamp
+(issue #18) that the matcher's sweep and #49's room record rely on, so on 2.0 only grove
+keeps it itself: one file per room, `<git-common-dir>/grove/rooms/<ws_id>`, holding the
+canonical worktree path (`grove_rooms_*`, `grove_room_*`).
+
+- **Where, and why there:** the repo's *shared* git dir (`.git/grove/rooms/` of the main
+  checkout), private to git — never a change, no `.gitignore` entry, nothing in the sidebar,
+  and untouched by cmux (an agent could still edit it, as it could anything in `.git`). Not workspace status entries (cmux
+  defines those as a work-status pill agents should clear when done) and not the workspace
+  description (visible and user-editable). Not the per-worktree `.git/worktrees/<name>/`
+  either: that is deleted with the worktree, and `grove rm`'s `gone` rung needs the record
+  to **outlive** it (the `wt merge` → `grove rm` composition).
+- **Keyed by tab id**, which cmux 2.0 keeps across an app restart (verified: every `ws_…` id
+  and `extra.key` survived a full restart), so a record can't be duplicated and needs no
+  live worktree to be found.
+- **Read once, up front:** `grove_cmux_workspaces_json` reads every record of the repo (no
+  cmux calls) into the normalized listing, and `grove_ws_stamp` on 2.0 reads the listing,
+  never the file — `grove rm` removes the worktree before it closes the tab. So the title
+  match, the sweep, the #49 room record and every `grove rm` guard run unchanged.
+- **Failures stay local:** a record that can't be read or holds no absolute path is warned
+  about and treated as unstamped; one bad file never fails the listing.
+- **Lifetime:** written by `grove go` (overwritten when a worktree is reused), deleted by
+  `grove rm` once the tab is closed, and pruned by `grove go` for tabs that no longer exist
+  in *any* local cmux session (`--all-sessions`, so a live tab in another session keeps its
+  record; a failed listing prunes nothing).
+- A room created under 0.6x and carried into 2.0 has no record: it degrades to the title
+  match and the cwd fallback, the existing fail-safe for unstamped tabs.
+
+**Groups on 2.0** are found by name, else made with `workspace group create --name <repo>
+--reuse` (one call, so two concurrent `grove go` runs can't make twin groups). No header
+workspace is created at the main checkout: a 2.0 group is its own header row. Groups are not
+pinned, so a group disappears with its last room and its style comes back on the next
+`go` (reconcile-on-every-go, above). Styling is `workspace group <g> update
+--color <hex>|--clear-color --icon <sym>|--clear-icon`, same semantics. Orphan adoption
+(issue #23) works off the tree cwd; it will also adopt a cmux-native `--worktree` tab of
+the repo, as it already does UI-made tabs.
+
+`grove doctor` prints which CLI it found (`cmux 0.6x CLI` / `cmux 2.0 CLI`).
 
 ## Configuration — the layered store
 

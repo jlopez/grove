@@ -7,6 +7,24 @@ All notable changes to grove are documented here. Format follows
 ## [Unreleased]
 
 ### Fixed
+- **grove works with cmux 2.0, and still with cmux 0.64/0.65.** cmux 2.0 replaced its
+  CLI — no `workspace-group` commands, no `workspace env`, no `create --command/--env`,
+  new listing shapes, no group anchors — so `grove go` died at "cmux workspace create
+  failed", `grove rm` found no tab and `grove restyle` found no group. grove now detects
+  which CLI it is driving (from the shape of `cmux workspace list --json`) and routes
+  every cmux call through one wrapper per verb; on 0.6x each wrapper issues exactly the
+  call grove made before. On 2.0, `grove go` creates a plain shell tab and types the
+  launch line into it (exporting `GROVE_WORKTREE_PATH`/`GROVE_REPO_PATH`/`GROVE_VERSION`
+  first, so the shell and the agent still see them; a tab added later does not), files it
+  in the repo's group by name (2.0 groups have no anchor tab, so none is created at the
+  main checkout), and closes the half-made tab if writing its record or starting the
+  agent fails. Because
+  2.0 can't store per-workspace env, grove's record of which worktree a tab belongs to
+  (#18, #49) is kept in `.git/grove/rooms/<tab id>` in the repo's shared git dir: private
+  to git, invisible in the sidebar, and outliving the worktree so `wt merge` → `grove rm`
+  still closes the leftover tab. `grove rm` deletes the record with the tab, and
+  `grove go` prunes records of tabs closed by hand. `grove doctor` says which CLI it
+  found. See docs/design.md, "cmux 2.0 — the second CLI dialect".
 - **`grove rm` no longer half-reaps a room that switched branches.** A room whose agent
   checked out another branch inside its worktree (stacked PRs, testing a sibling) was
   invisible to `grove rm <branch>`, which looked the worktree up by checked-out branch:

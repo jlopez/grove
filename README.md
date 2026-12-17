@@ -149,7 +149,7 @@ If you use [direnv](https://direnv.net) to switch `gh` accounts per directory (e
 | Tool | Required | Install |
 |------|----------|---------|
 | [worktrunk](https://worktrunk.dev) (`wt`) | ✅ | `brew install worktrunk` |
-| [cmux](https://cmux.dev) | ✅ | install cmux.app |
+| [cmux](https://cmux.dev) 0.64+ or 2.0 | ✅ | install cmux.app |
 | `jq` | ✅ | `brew install jq` |
 | [Claude Code](https://claude.com/claude-code) | ✅ | `claude` on PATH |
 | [direnv](https://direnv.net) | optional | `brew install direnv` (multi-account) |
@@ -164,6 +164,8 @@ If you use [direnv](https://direnv.net) to switch `gh` accounts per directory (e
 2. reads the new worktree path from `wt list --format json`.
 3. `cmux workspace create --cwd <worktree> --command 'claude "<prompt>"'`.
 4. files the workspace under the repo's group via `cmux workspace-group add`, creating the group (anchor = main checkout) on first use.
+
+That is the cmux 0.6x flow. cmux 2.0 rewrote its CLI; grove detects which one it is talking to and uses the 2.0 equivalents (create the tab, then type the launch line into its shell; groups by name, with no anchor tab). On 2.0, grove's record of which worktree a tab belongs to lives in a small file per tab under the repo's `.git/grove/rooms/`, because 2.0 has no per-workspace environment. See [docs/design.md](docs/design.md#cmux-20--the-second-cli-dialect).
 
 cmux is reachable because grove runs from a cmux tab and inherits `CMUX_*` env, so the new workspace lands in the right window.
 
